@@ -137,9 +137,18 @@ jobs:
 
       - name: Install wasmtime CLI
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          curl -fsSL https://wasmtime.dev/install.sh | bash
+          WT_VER="$(gh api repos/bytecodealliance/wasmtime/releases/latest --jq .tag_name 2>/dev/null || true)"
+          if [[ ! "$WT_VER" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            WT_VER="v52.0.1"
+          fi
+          echo "Installing Wasmtime ${WT_VER} from GitHub Release CDN..."
+          mkdir -p "$HOME/.wasmtime/bin"
+          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/${WT_VER}/wasmtime-${WT_VER}-x86_64-linux.tar.xz" | tar -xJ --strip-components=1 -C "$HOME/.wasmtime/bin" --wildcards '*/wasmtime'
+          "$HOME/.wasmtime/bin/wasmtime" --version
           echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
 
       - name: Run wasmtime CLI E2E smoke tests (version, synth-sdks, macho-align, codesign, asc-jwt, udzo-compress)

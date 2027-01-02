@@ -1592,6 +1592,86 @@ fn is_within_root(cand: &Path, bundle_root: &Path) -> bool {
     }
 }
 
+fn is_valid_apple_app_bundle_dir(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let is_app = match dir.extension().and_then(|e| e.to_str()) {
+        Some(ext) => ext.eq_ignore_ascii_case("app"),
+        None => false,
+    };
+    if !is_app {
+        return false;
+    }
+    dir.join("Contents/Info.plist").is_file()
+        || dir.join("Info.plist").is_file()
+        || dir.join("Contents/Frameworks").is_dir()
+        || dir.join("Frameworks").is_dir()
+        || dir.join("Contents/MacOS").is_dir()
+}
+
+pub fn resolve_enclosing_bundle_root(target: &Path) -> PathBuf {
+    let canon = canonicalize_lex(target);
+    let mut outermost: Option<&Path> = None;
+    for anc in canon.ancestors().skip(1) {
+        if is_valid_apple_app_bundle_dir(anc) {
+            outermost = Some(anc);
+        }
+    }
+    match outermost {
+        Some(root) => canonicalize_lex(root),
+        None => canon,
+    }
+}
+
+fn collect_shallow_host_bundle_machos(bundle_root: &Path) -> Vec<PathBuf> {
+    let mut cands: Vec<PathBuf> = Vec::new();
+    for dir in [bundle_root.join("Contents/MacOS"), bundle_root.to_path_buf()] {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.is_file() && is_linked_macho_file(&p) {
+                    cands.push(p);
+                }
+            }
+        }
+    }
+    cands.sort();
+    cands.dedup();
+    cands
+}
+
+fn resolve_host_executable_rpaths(
+    host_exe: &Path,
+    host_exec_dir: &Path,
+    bundle_root: &Path,
+) -> Vec<PathBuf> {
+    let mut resolved_rpaths: Vec<PathBuf> = Vec::new();
+    let host_loader_dir = host_exe.parent().unwrap_or(host_exec_dir);
+    if let Ok((_, parsed)) = parse_macho_file(host_exe, false) {
+        for (sl, _) in &parsed {
+            for rp in &sl.rpaths {
+                if rp.trim_end_matches('/') == "/usr/lib/swift" {
+                    continue;
+                }
+                if let Ok(rp_dir) = resolve_at_path(
+                    rp,
+                    host_exec_dir,
+                    host_loader_dir,
+                    Some(bundle_root),
+                    "host",
+                    "LC_RPATH",
+                ) {
+                    if !resolved_rpaths.contains(&rp_dir) {
+                        resolved_rpaths.push(rp_dir);
+                    }
+                }
+            }
+        }
+    }
+    resolved_rpaths
+}
+
 fn resolve_at_path(
     raw: &str,
     exec_dir: &Path,
@@ -2086,11 +2166,15 @@ pub fn run_macho_verify(opts: &MachoVerifyOptions) -> MachoVerifyReport {
                 continue;
             }
             let main_exe = locate_bundle_main_executable(target, &machos);
-            let exec_dir = main_exe
+            let mut exec_dir = main_exe
                 .as_ref()
                 .and_then(|m| m.parent().map(PathBuf::from))
                 .unwrap_or_else(|| target.join("Contents/MacOS"));
-            let bundle_root = canonicalize_lex(target);
+            let target_canon = canonicalize_lex(target);
+            let bundle_root = match opts.bundle_root.as_deref() {
+                Some(explicit) => canonicalize_lex(explicit),
+                None => resolve_enclosing_bundle_root(&target_canon),
+            };
 
             let mut main_rpaths: Vec<PathBuf> = Vec::new();
             if opts.check_linkage {
@@ -2099,21 +2183,47 @@ pub fn run_macho_verify(opts: &MachoVerifyOptions) -> MachoVerifyReport {
                         Ok((_, parsed)) => {
                             let sls: Vec<MachoSliceReport> =
                                 parsed.iter().map(|(s, _)| s.clone()).collect();
+                            let main_is_mh_execute =
+                                sls.iter().any(|s| s.filetype == MH_EXECUTE);
+                            let mut host_rpaths: Vec<PathBuf> = Vec::new();
+                            if bundle_root != target_canon && !main_is_mh_execute {
+                                let host_cands =
+                                    collect_shallow_host_bundle_machos(&bundle_root);
+                                if let Some(host_exe) =
+                                    locate_bundle_main_executable(&bundle_root, &host_cands)
+                                {
+                                    if let Some(hdir) = host_exe.parent() {
+                                        let hdir_buf = hdir.to_path_buf();
+                                        host_rpaths = resolve_host_executable_rpaths(
+                                            &host_exe,
+                                            &hdir_buf,
+                                            &bundle_root,
+                                        );
+                                        exec_dir = hdir_buf;
+                                    }
+                                }
+                            }
                             match verify_linkage_for_slices(
                                 me,
                                 &sls,
                                 &exec_dir,
                                 Some(&bundle_root),
-                                &[],
+                                &host_rpaths,
                                 &arch_cache,
                             ) {
-                                Ok(rps) => main_rpaths = rps,
+                                Ok(mut rps) => {
+                                    for hrp in host_rpaths {
+                                        if !rps.contains(&hrp) {
+                                            rps.push(hrp);
+                                        }
+                                    }
+                                    main_rpaths = rps;
+                                }
                                 Err(e) => errors.push(e),
                             }
                         }
                         Err(e) => errors.push(e),
                     }
-                
                 }
             }
 
@@ -2451,6 +2561,29 @@ mod tests {
         dylibs: &[&str],
         rpaths: &[&str],
     ) -> Vec<u8> {
+        build_synthetic_macho64_ft(
+            cputype,
+            MH_EXECUTE,
+            platform,
+            stroff_misalign,
+            include_cs,
+            zero_gap_before_cs,
+            dylibs,
+            rpaths,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_synthetic_macho64_ft(
+        cputype: u32,
+        filetype: u32,
+        platform: u32,
+        stroff_misalign: usize,
+        include_cs: bool,
+        zero_gap_before_cs: usize,
+        dylibs: &[&str],
+        rpaths: &[&str],
+    ) -> Vec<u8> {
         let page_sz = page_size_for_cputype(cputype);
         let linkedit_off = 0x2000usize;
         let mut cur = linkedit_off;
@@ -2580,7 +2713,7 @@ mod tests {
         let mut buf = vec![0u8; cur];
         write_u32(&mut buf, 0, MH_MAGIC_64, false);
         write_u32(&mut buf, 4, cputype, false);
-        write_u32(&mut buf, 12, MH_EXECUTE, false);
+        write_u32(&mut buf, 12, filetype, false);
         write_u32(&mut buf, 16, cmds.len() as u32, false);
         write_u32(&mut buf, 20, all_cmds.len() as u32, false);
         buf[32..32 + all_cmds.len()].copy_from_slice(&all_cmds);
@@ -2889,6 +3022,264 @@ mod tests {
             .errors
             .iter()
             .any(|e| e.contains("Authentic UI gate (rn)")));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn verify_standalone_nested_helper_app_and_appex_enclosing_rpath() {
+        let tmp = std::env::temp_dir().join(format!(
+            "apple-cross-nested-rpath-test-{}",
+            safe_process_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let make_opts = |target_path: PathBuf, plat: u32| MachoVerifyOptions {
+            paths: vec![target_path],
+            expected_archs: Some(vec!["arm64".to_string()]),
+            expected_platforms: Some(vec![plat]),
+            allowed_filetypes: None,
+            require_codesign: true,
+            strict_codesign: true,
+            check_linkage: true,
+            check_nested: true,
+            bundle_root: None,
+            executable_dir: None,
+            entitlements_path: None,
+            require_authentic_ui: false,
+            ui_stack: "auto".to_string(),
+            min_bytes: None,
+        };
+
+        // Pos 1: macOS Electron-style nested Helper.app referencing outer Contents/Frameworks
+        let outer_app = tmp.join("Outer.app");
+        let electron_fw_dir =
+            outer_app.join("Contents/Frameworks/Electron Framework.framework/Versions/A");
+        let helper_app =
+            outer_app.join("Contents/Frameworks/DeskFleet Helper (Renderer).app");
+        let helper_macos = helper_app.join("Contents/MacOS");
+        fs::create_dir_all(&electron_fw_dir).unwrap();
+        fs::create_dir_all(&helper_macos).unwrap();
+        fs::write(
+            outer_app.join("Contents/Info.plist"),
+            "<plist><dict><key>CFBundleExecutable</key><string>Outer</string></dict></plist>",
+        )
+        .unwrap();
+        fs::write(
+            helper_app.join("Contents/Info.plist"),
+            "<plist><dict><key>CFBundleExecutable</key><string>DeskFleet Helper (Renderer)</string></dict></plist>",
+        )
+        .unwrap();
+
+        let electron_dylib = build_synthetic_macho64_ft(
+            CPU_TYPE_ARM64,
+            MH_DYLIB,
+            PLATFORM_MACOS,
+            0,
+            true,
+            0,
+            &[],
+            &[],
+        );
+        fs::write(electron_fw_dir.join("Electron Framework"), &electron_dylib).unwrap();
+
+        let helper_exe = build_synthetic_macho64_ft(
+            CPU_TYPE_ARM64,
+            MH_EXECUTE,
+            PLATFORM_MACOS,
+            0,
+            true,
+            0,
+            &["@rpath/Electron Framework.framework/Versions/A/Electron Framework"],
+            &["@executable_path/../../../"],
+        );
+        fs::write(
+            helper_macos.join("DeskFleet Helper (Renderer)"),
+            &helper_exe,
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_enclosing_bundle_root(&helper_app),
+            canonicalize_lex(&outer_app)
+        );
+        let pos1 = run_macho_verify(&make_opts(helper_app.clone(), PLATFORM_MACOS));
+        assert!(pos1.ok, "Pos 1 nested Helper.app failed: {:?}", pos1.errors);
+
+        // Pos 2: iOS flat OuterIos.app + PlugIns/ShareExtension.appex referencing ../../Frameworks
+        let outer_ios = tmp.join("OuterIos.app");
+        let shared_fw_dir = outer_ios.join("Frameworks/SharedKit.framework");
+        let appex_dir = outer_ios.join("PlugIns/ShareExtension.appex");
+        fs::create_dir_all(&shared_fw_dir).unwrap();
+        fs::create_dir_all(&appex_dir).unwrap();
+        fs::write(
+            outer_ios.join("Info.plist"),
+            "<plist><dict><key>CFBundleExecutable</key><string>OuterIos</string></dict></plist>",
+        )
+        .unwrap();
+        fs::write(
+            appex_dir.join("Info.plist"),
+            "<plist><dict><key>CFBundleExecutable</key><string>ShareExtension</string></dict></plist>",
+        )
+        .unwrap();
+        let shared_dylib = build_synthetic_macho64_ft(
+            CPU_TYPE_ARM64,
+            MH_DYLIB,
+            PLATFORM_IOS,
+            0,
+            true,
+            0,
+            &[],
+            &[],
+        );
+        fs::write(shared_fw_dir.join("SharedKit"), &shared_dylib).unwrap();
+        let appex_exe = build_synthetic_macho64_ft(
+            CPU_TYPE_ARM64,
+            MH_EXECUTE,
+            PLATFORM_IOS,
+            0,
+            true,
+            0,
+            &["@rpath/SharedKit.framework/SharedKit"],
+            &["@executable_path/../../Frameworks"],
+        );
+        fs::write(appex_dir.join("ShareExtension"), &appex_exe).unwrap();
+
+        // Also verify multi-level nesting (OuterIos.app/Watch/WatchApp.app/PlugIns/Ext.appex -> OuterIos.app)
+        let deep_ext = outer_ios.join("Watch/WatchApp.app/PlugIns/Ext.appex");
+        fs::create_dir_all(outer_ios.join("Watch/WatchApp.app")).unwrap();
+        fs::write(
+            outer_ios.join("Watch/WatchApp.app/Info.plist"),
+            "<plist><dict><key>CFBundleExecutable</key><string>WatchApp</string></dict></plist>",
+        )
+        .unwrap();
+        fs::create_dir_all(&deep_ext).unwrap();
+        assert_eq!(
+            resolve_enclosing_bundle_root(&deep_ext),
+            canonicalize_lex(&outer_ios)
+        );
+
+        let pos2 = run_macho_verify(&make_opts(appex_dir, PLATFORM_IOS));
+        assert!(pos2.ok, "Pos 2 iOS ShareExtension.appex failed: {:?}", pos2.errors);
+
+        // Pos 3: macOS Sub.bundle (MH_BUNDLE, no own LC_RPATH) inheriting Outer.app MH_EXECUTE LC_RPATH
+        let outer_macos = outer_app.join("Contents/MacOS");
+        fs::create_dir_all(&outer_macos).unwrap();
+        let outer_exe = build_synthetic_macho64_ft(
+            CPU_TYPE_ARM64,
+            MH_EXECUTE,
+            PLATFORM_MACOS,
+            0,
+            true,
+            0,
+            &["@rpath/Electron Framework.framework/Versions/A/Electron Framework"],
+            &["@executable_path/../Frameworks"],
+        );
+        fs::write(outer_macos.join("Outer"), &outer_exe).unwrap();
+
+        let sub_bundle = outer_app.join("Contents/PlugIns/Sub.bundle");
+        let sub_macos = sub_bundle.join("Contents/MacOS");
+        fs::create_dir_all(&sub_macos).unwrap();
+        let sub_bin = build_synthetic_macho64_ft(
+            CPU_TYPE_ARM64,
+            MH_BUNDLE,
+            PLATFORM_MACOS,
+            0,
+            true,
+            0,
+            &["@rpath/Electron Framework.framework/Versions/A/Electron Framework"],
+            &[],
+        );
+        fs::write(sub_macos.join("Sub"), &sub_bin).unwrap();
+
+        let pos3 = run_macho_verify(&make_opts(sub_bundle, PLATFORM_MACOS));
+        assert!(pos3.ok, "Pos 3 nested MH_BUNDLE failed: {:?}", pos3.errors);
+
+        // Neg 4: Nested Helper.app with LC_RPATH escaping Outer.app -> must fail with "escaping bundle root"
+        let escape_helper = outer_app.join("Contents/Frameworks/EscapeHelper.app");
+        fs::create_dir_all(escape_helper.join("Contents/MacOS")).unwrap();
+        let escape_exe = build_synthetic_macho64_ft(
+            CPU_TYPE_ARM64,
+            MH_EXECUTE,
+            PLATFORM_MACOS,
+            0,
+            true,
+            0,
+            &[],
+            &["@executable_path/../../../../../../Outside"],
+        );
+        fs::write(
+            escape_helper.join("Contents/MacOS/EscapeHelper"),
+            &escape_exe,
+        )
+        .unwrap();
+        let neg4 = run_macho_verify(&make_opts(escape_helper, PLATFORM_MACOS));
+        assert!(!neg4.ok);
+        assert!(
+            neg4.errors.iter().any(|e| e.contains("escaping bundle root")),
+            "Neg 4 expected 'escaping bundle root', got: {:?}",
+            neg4.errors
+        );
+
+        // Neg 5: Nested Helper.app (MH_EXECUTE) with NO LC_RPATH must NOT inherit Outer.app's LC_RPATH
+        let no_rp_helper = outer_app.join("Contents/Frameworks/NoRpathHelper.app");
+        fs::create_dir_all(no_rp_helper.join("Contents/MacOS")).unwrap();
+        let no_rp_exe = build_synthetic_macho64_ft(
+            CPU_TYPE_ARM64,
+            MH_EXECUTE,
+            PLATFORM_MACOS,
+            0,
+            true,
+            0,
+            &["@rpath/Electron Framework.framework/Versions/A/Electron Framework"],
+            &[],
+        );
+        fs::write(
+            no_rp_helper.join("Contents/MacOS/NoRpathHelper"),
+            &no_rp_exe,
+        )
+        .unwrap();
+        let neg5 = run_macho_verify(&make_opts(no_rp_helper, PLATFORM_MACOS));
+        assert!(!neg5.ok);
+        assert!(
+            neg5.errors
+                .iter()
+                .any(|e| e.contains("unresolved dylib dependency")),
+            "Neg 5 expected 'unresolved dylib dependency', got: {:?}",
+            neg5.errors
+        );
+
+        // Neg 6: Non-bundle parent dir `fake_workspace.app/work/Standalone.app` must NOT widen containment
+        let fake_ws = tmp.join("fake_workspace.app/work/Standalone.app");
+        fs::create_dir_all(fake_ws.join("Contents/MacOS")).unwrap();
+        fs::write(
+            fake_ws.join("Contents/Info.plist"),
+            "<plist><dict><key>CFBundleExecutable</key><string>Standalone</string></dict></plist>",
+        )
+        .unwrap();
+        let standalone_exe = build_synthetic_macho64_ft(
+            CPU_TYPE_ARM64,
+            MH_EXECUTE,
+            PLATFORM_MACOS,
+            0,
+            true,
+            0,
+            &[],
+            &["@executable_path/../../.."],
+        );
+        fs::write(fake_ws.join("Contents/MacOS/Standalone"), &standalone_exe).unwrap();
+        assert_eq!(
+            resolve_enclosing_bundle_root(&fake_ws),
+            canonicalize_lex(&fake_ws)
+        );
+        let neg6 = run_macho_verify(&make_opts(fake_ws, PLATFORM_MACOS));
+        assert!(!neg6.ok);
+        assert!(
+            neg6.errors.iter().any(|e| e.contains("escaping bundle root")),
+            "Neg 6 expected 'escaping bundle root', got: {:?}",
+            neg6.errors
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

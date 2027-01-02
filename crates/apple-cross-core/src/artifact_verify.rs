@@ -717,11 +717,7 @@ pub fn run_artifact_verify(cfg: &ArtifactVerifyConfig) -> Result<ArtifactVerifyR
         strict_codesign: cfg.strict_codesign,
         check_linkage: true,
         check_nested: true,
-        bundle_root: if cfg.path.is_dir() {
-            Some(cfg.path.clone())
-        } else {
-            None
-        },
+        bundle_root: None,
         executable_dir: None,
         entitlements_path: None,
         require_authentic_ui: cfg.require_authentic_ui,

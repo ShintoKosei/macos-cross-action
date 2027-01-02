@@ -569,6 +569,109 @@ def test_linkage_closure_negative_controls(tmp_path: Path) -> None:
         va.verify_bundle(app_unsigned_nested, require_signed=True, check_nested=True)
 
 
+def test_standalone_verify_nested_helper_app_and_appex_rpath_closure(tmp_path: Path) -> None:
+    host_ent = {"com.apple.security.app-sandbox": True}
+    app = _make_linked_bundle(tmp_path / "deskfleet_host", entitlements=host_ent)
+
+    helper_ent = {
+        "com.apple.security.app-sandbox": True,
+        "com.apple.security.cs.allow-jit": True,
+    }
+    helper_ent_plist = tmp_path / "helper_entitlements.plist"
+    helper_ent_plist.write_bytes(plistlib.dumps(helper_ent, fmt=plistlib.FMT_XML))
+
+    # Nested Electron/Chromium-style Helper.app inside Contents/Frameworks/
+    helper_app = app / "Contents" / "Frameworks" / "DeskFleet Helper (Renderer).app"
+    helper_macos = helper_app / "Contents" / "MacOS"
+    helper_macos.mkdir(parents=True)
+    (helper_app / "Contents" / "Info.plist").write_bytes(
+        plistlib.dumps(
+            {
+                "CFBundleIdentifier": "com.example.deskfleet.helper.renderer",
+                "CFBundleExecutable": "DeskFleet Helper (Renderer)",
+                "CFBundlePackageType": "APPL",
+            }
+        )
+    )
+    helper_arm = _build_macho64(
+        cputype=va.CPU_TYPE_ARM64,
+        filetype=va.MH_EXECUTE,
+        rpaths=["@executable_path/../../.."],
+        dylibs=[(va.LC_LOAD_DYLIB, "@rpath/libdemo.dylib")],
+        entitlements=helper_ent,
+    )
+    helper_x64 = _build_macho64(
+        cputype=va.CPU_TYPE_X86_64,
+        filetype=va.MH_EXECUTE,
+        rpaths=["@executable_path/../../.."],
+        dylibs=[(va.LC_LOAD_DYLIB, "@rpath/libdemo.dylib")],
+        entitlements=helper_ent,
+    )
+    (helper_macos / "DeskFleet Helper (Renderer)").write_bytes(
+        _build_fat_macho([(va.CPU_TYPE_ARM64, helper_arm), (va.CPU_TYPE_X86_64, helper_x64)])
+    )
+
+    # Nested macOS app extension inside Contents/PlugIns/ShareExt.appex
+    appex = app / "Contents" / "PlugIns" / "ShareExt.appex"
+    appex_macos = appex / "Contents" / "MacOS"
+    appex_macos.mkdir(parents=True)
+    (appex / "Contents" / "Info.plist").write_bytes(
+        plistlib.dumps(
+            {
+                "CFBundleIdentifier": "com.example.deskfleet.shareext",
+                "CFBundleExecutable": "ShareExt",
+                "CFBundlePackageType": "XPC!",
+            }
+        )
+    )
+    appex_arm = _build_macho64(
+        cputype=va.CPU_TYPE_ARM64,
+        filetype=va.MH_EXECUTE,
+        rpaths=["@executable_path/../../../../Frameworks"],
+        dylibs=[(va.LC_LOAD_DYLIB, "@rpath/libdemo.dylib")],
+    )
+    appex_x64 = _build_macho64(
+        cputype=va.CPU_TYPE_X86_64,
+        filetype=va.MH_EXECUTE,
+        rpaths=["@executable_path/../../../../Frameworks"],
+        dylibs=[(va.LC_LOAD_DYLIB, "@rpath/libdemo.dylib")],
+    )
+    (appex_macos / "ShareExt").write_bytes(
+        _build_fat_macho([(va.CPU_TYPE_ARM64, appex_arm), (va.CPU_TYPE_X86_64, appex_x64)])
+    )
+
+    assert va._resolve_enclosing_bundle_root(helper_app) == app.resolve()
+    assert va._resolve_enclosing_bundle_root(appex) == app.resolve()
+
+    helper_res = va.verify_bundle(
+        helper_app,
+        require_signed=True,
+        check_linkage=True,
+        check_entitlements_path=helper_ent_plist,
+    )
+    assert len(helper_res) == 1
+
+    appex_summary = va.verify_artifact_path(appex, require_signed=True, check_linkage=True)
+    assert appex_summary["format"] == "bundle"
+    assert appex_summary["verified_macho_count"] == 1
+
+    assert (
+        va.main(
+            [
+                "--path",
+                str(helper_app),
+                "--check-entitlements",
+                str(helper_ent_plist),
+            ]
+        )
+        == 0
+    )
+
+    # Explicit bundle_root override still enforces strict inner-bundle containment
+    with pytest.raises(va.VerificationError, match="escaping bundle root"):
+        va.verify_bundle(helper_app, bundle_root=helper_app, check_linkage=True)
+
+
 # ---------------------------------------------------------------------------
 # 4. Multi-Format Verification: Flat .pkg, .xcframework(.zip), .dmg, Auto-Detect
 # ---------------------------------------------------------------------------

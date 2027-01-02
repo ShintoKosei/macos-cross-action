@@ -289,6 +289,26 @@ def _is_within_root(candidate, bundle_root):
   except ValueError:
     return False
 
+def _is_valid_apple_app_bundle_dir(path: Path) -> bool:
+  p = Path(path)
+  if not p.is_dir() or p.suffix.lower() != '.app':
+    return False
+  return (
+      (p / 'Contents' / 'Info.plist').is_file()
+      or (p / 'Info.plist').is_file()
+      or (p / 'Contents' / 'Frameworks').is_dir()
+      or (p / 'Frameworks').is_dir()
+      or (p / 'Contents' / 'MacOS').is_dir()
+  )
+
+def _resolve_enclosing_bundle_root(bundle_path: Path) -> Path:
+  canon = Path(bundle_path).resolve()
+  outermost = None
+  for anc in canon.parents:
+    if _is_valid_apple_app_bundle_dir(anc):
+      outermost = anc
+  return outermost.resolve() if outermost is not None else canon
+
 def _resolve_at_path(raw, *, executable_dir, loader_dir, bundle_root, label, kind):
   if raw == '@executable_path' or raw.startswith('@executable_path/'):
     rel = raw[len('@executable_path'):].lstrip('/')
@@ -648,7 +668,7 @@ def verify_macho(path, *, expected_archs=None, expected_platform=PLATFORM_MACOS,
     raise VerificationError(f'{file_path}: missing LC_BUILD_VERSION (0x{LC_BUILD_VERSION:02x}) load command')
   return MachOVerificationResult(path=file_path, is_universal=bool(f0.get('is_universal')), slices=sls)
 
-def verify_bundle(bundle_path, *, expected_arches=None, require_signed=False, check_linkage=True, check_nested=True, check_entitlements_path=None, expected_platform=PLATFORM_MACOS, allowed_filetypes=None, require_code_signature=None, strict_code_signature=False, require_authentic_ui=False, ui_stack='auto', min_bytes=None, ui_tree_path=None):
+def verify_bundle(bundle_path, *, expected_arches=None, require_signed=False, check_linkage=True, check_nested=True, check_entitlements_path=None, expected_platform=PLATFORM_MACOS, allowed_filetypes=None, require_code_signature=None, strict_code_signature=False, require_authentic_ui=False, ui_stack='auto', min_bytes=None, ui_tree_path=None, bundle_root=None):
   from src.rust_core import ensure_rust_core_binary_required, run_rust_macho_verify
   bundle = Path(bundle_path)
   if not bundle.is_dir():
@@ -658,7 +678,8 @@ def verify_bundle(bundle_path, *, expected_arches=None, require_signed=False, ch
     raise VerificationError(f'No Mach-O binaries found inside {bundle}')
   main_exe = _locate_bundle_main_executable(bundle, macho_files)
   effective_signed = require_code_signature if require_code_signature is not None else require_signed
-  res = run_rust_macho_verify([bundle], arches=expected_arches, platform=_format_platform_arg(expected_platform, require_build_version=True), filetypes=_format_filetypes_arg(allowed_filetypes), require_codesign=effective_signed, strict_codesign=strict_code_signature, check_linkage=check_linkage, check_nested=check_nested, require_authentic_ui=require_authentic_ui, ui_stack=ui_stack if require_authentic_ui else '', min_bytes=min_bytes if require_authentic_ui else None, binary=ensure_rust_core_binary_required())
+  explicit_root = Path(bundle_root) if bundle_root is not None else None
+  res = run_rust_macho_verify([bundle], arches=expected_arches, platform=_format_platform_arg(expected_platform, require_build_version=True), filetypes=_format_filetypes_arg(allowed_filetypes), require_codesign=effective_signed, strict_codesign=strict_code_signature, check_linkage=check_linkage, check_nested=check_nested, bundle_root=explicit_root, require_authentic_ui=require_authentic_ui, ui_stack=ui_stack if require_authentic_ui else '', min_bytes=min_bytes if require_authentic_ui else None, binary=ensure_rust_core_binary_required())
   if not isinstance(res, dict) or res.get('ok') is not True or (not res.get('files')):
     errs = res.get('errors') or ([res.get('error')] if res.get('error') else ['Bundle verification failed']) if isinstance(res, dict) else [str(res)]
     raise VerificationError(_normalize_rust_macho_err('; '.join((str(e) for e in errs))))
